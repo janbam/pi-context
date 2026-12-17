@@ -25,7 +25,7 @@ test("cancels when any message or contextual custom message arrives", () => {
     for (const role of ["user", "assistant", "toolResult", "bashExecution"]) {
         assert.equal(
             didConversationAdvance(
-                branchWith({ id: `message-${role}`, type: "message", message: { role } }),
+                branchWith({ id: `message-${role}`, type: "message", message: { role, content: [] } }),
                 anchor.id,
             ),
             true,

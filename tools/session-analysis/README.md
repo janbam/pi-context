@@ -29,6 +29,8 @@ Auxiliary cumulative-token and threshold-simulation charts are collapsed by defa
 
 Calls join results by `toolCallId` on parent ancestry, not by proximity alone. Ambiguous IDs, missing results, orphan results and unknown result status remain explicit. A successful tool result is not proof of successful business work. Bash commands are not automatically classified as tests, builds or deployments because that would require interpreting their contents.
 
+The report warns when it detects codemode or recorded nested calls. Tool counts, compaction attribution, recovery, and threshold simulation use direct transcript calls, so sessions with nested calls may have activity that those measurements miss.
+
 Tool times are record timestamps. They are not precise execution start/end instrumentation; execution duration is unknown. Output size is the joined text's JavaScript string length (UTF-16 code units), including any tool-added notices, not tokens or original file size. Images are not counted as text. Truncation is based on recorded indicators; absence of an indicator is not a completeness guarantee. An explicitly paged read is not by itself an output-truncation error.
 
 A `context_compact` result such as `compact start` only acknowledges the call. An attempt with no attributable `branch_summary` remains unconfirmed, even if the process exits successfully. A non-error, positive-input assistant descendant is evidence of model continuation, not task completion. Pending or cut-off snapshots cannot prove an attempt permanently failed.
