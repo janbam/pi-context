@@ -20,6 +20,19 @@ export function findCompactRequest(branch: readonly SessionEntry[], toolCallId: 
     }
 }
 
+/** Detect unjoined host work even when its parent tool returned a successful result. */
+export function hasUnfinishedTools(results: TurnEndEvent["toolResults"]): boolean {
+    return results.some((result) => {
+        if (result.nestedCalls?.calls.some((call) => call.status === "unfinished")) return true;
+
+        // Codemode closes the script VM and signals abandoned calls without joining their host promises.
+        const details = result.details;
+        return result.toolName === "codemode" && typeof details === "object" && details !== null &&
+            "calls" in details && Array.isArray(details.calls) &&
+            details.calls.some((call) => call?.status === "running" || call?.status === "cancelled");
+    });
+}
+
 /** Verify the request completed and collect the batch output that belongs on the new branch. */
 export function collectCompactOutput(event: TurnEndEvent, toolCallId: string, parentCallId?: string) {
     // Verify a nested request against its containing result even if the script caught an error.

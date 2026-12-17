@@ -20,7 +20,7 @@ import {
     resolveAcmAction,
     type AcmSessionState,
 } from "./acm.js";
-import { CodemodeStoreEntryType, collectCompactOutput, compactStoreDelta, findCompactRequest } from "./compact-step.js";
+import { CodemodeStoreEntryType, collectCompactOutput, compactStoreDelta, findCompactRequest, hasUnfinishedTools } from "./compact-step.js";
 import {
     describeHistoryInterval,
     estimateHistoryTokens,
@@ -319,6 +319,10 @@ export default function (pi: ExtensionAPI) {
                 for (let i = branch.length - 1; i >= 0; i--) {
                     const entry = branch[i];
 
+                    // Private continuation notices and bookkeeping are not useful timeline anchors.
+                    if (entry.type === "custom" || entry.type === "label" ||
+                        (entry.type === "custom_message" && entry.customType !== RetainedCompactOutputType)) continue;
+
                     // 1. Check ToolResults
                     if (entry.type === 'message' && entry.message.role === 'toolResult') {
                         const tr = entry.message as any;
@@ -374,16 +378,31 @@ export default function (pi: ExtensionAPI) {
             const backboneIds = new Set(branch.map((e) => e.id));
             const sequence: SessionEntry[] = [];
 
+            // Index summaries with prepended output/store entries by their logical branch target.
+            const stagedSummaries = new Map<string, SessionEntry[]>();
+            const stagedSummaryIds = new Set<string>();
+            for (const entry of sm.getEntries()) {
+                if (entry.type !== "branch_summary" || backboneIds.has(entry.id)) continue;
+                const targetId = (entry.details as { piContextTargetId?: string } | undefined)?.piContextTargetId;
+                if (!targetId || targetId === entry.parentId || !backboneIds.has(targetId)) continue;
+                const summaries = stagedSummaries.get(targetId) ?? [];
+                summaries.push(entry);
+                stagedSummaries.set(targetId, summaries);
+                stagedSummaryIds.add(entry.id);
+            }
+
             branch.forEach((entry) => {
                 sequence.push(entry);
 
                 // Preserve side-summary logic: Show branch summaries/compactions that are off-path
                 const children = sm.getChildren(entry.id);
                 children.forEach((child) => {
-                    if ((child.type === "branch_summary" || child.type === "compaction") && !backboneIds.has(child.id)) {
+                    if ((child.type === "branch_summary" || child.type === "compaction") &&
+                        !backboneIds.has(child.id) && !stagedSummaryIds.has(child.id)) {
                         sequence.push(child);
                     }
                 });
+                sequence.push(...(stagedSummaries.get(entry.id) ?? []));
             });
 
             const getMsgContent = (entry: SessionEntry): string => {
@@ -620,6 +639,7 @@ export default function (pi: ExtensionAPI) {
         }
         if (request.invalidated) return cancel("more than one compact request was made.");
         if (ctx.hasPendingMessages()) return cancel("new input is queued.");
+        if (hasUnfinishedTools(event.toolResults)) return cancel("a nested tool was still running when its parent finished. Await all nested calls before retrying.");
         const output = collectCompactOutput(event, request.toolCallId, request.parentCallId);
         if (!output) return cancel("the requesting tool did not finish with a verifiable compact result.");
 
@@ -692,7 +712,7 @@ export default function (pi: ExtensionAPI) {
                     if (storeDelta) sm.appendCustomEntry(CodemodeStoreEntryType, storeDelta);
                     const target = sm.getLeafId()!;
                     sm.branch(originalLeaf);
-                    nid = sm.branchWithSummary(target, summary);
+                    nid = sm.branchWithSummary(target, summary, { piContextTargetId: requestedCompaction.tid });
                 } finally {
                     sm.branch(originalLeaf);
                 }

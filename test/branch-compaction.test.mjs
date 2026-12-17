@@ -13,7 +13,7 @@ import { Type } from "typebox";
 import registerContext from "../dist/index.js";
 
 /** Use Pi's real tool runner, persistence, command dispatch, and navigation with scripted model responses. */
-async function createHarness(t, codemode) {
+async function createHarness(t, codemode, onEcho = () => delay(5)) {
     const dir = await mkdtemp(join(tmpdir(), "pi-context-branch-test-"));
     const faux = fauxProvider();
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
@@ -24,7 +24,7 @@ async function createHarness(t, codemode) {
             name: "echo", label: "Echo", description: "Return the submitted text.",
             parameters: Type.Object({ s: Type.String() }),
             async execute(_id, { s }) {
-                await delay(5);
+                await onEcho(s);
                 return { content: [{ type: "text", text: `echo:${s}` }] };
             },
         });
@@ -79,9 +79,9 @@ for (const codemode of [false, true]) {
             (context) => {
                 continuation = context.messages;
                 return codemode ? fauxAssistantMessage([fauxToolCall("codemode", { code: "text(load('after-compact'));" }, { id: "read-store" })])
-                    : fauxAssistantMessage("CONTINUED");
+                    : fauxAssistantMessage([fauxToolCall("context_checkpoint", { name: "continued" }, { id: "resumed-checkpoint" })]);
             },
-            ...(codemode ? [fauxAssistantMessage("CONTINUED")] : []),
+            fauxAssistantMessage("CONTINUED"),
         ]);
         await session.prompt("REMOVE_THIS_SUFFIX");
         // The branch continuation is a new run, scheduled once the old run settles.
@@ -106,9 +106,55 @@ for (const codemode of [false, true]) {
         assert.match(JSON.stringify(oldBranch), /REMOVE_THIS_SUFFIX.*echo:COMPLETED/s);
         const output = sm.getBranch().find((entry) => entry.type === "custom_message" && entry.customType === "pi-context-codemode-output");
         assert.equal(output.parentId, target);
+        assert.equal(summary.details.piContextTargetId, target);
         if (codemode) {
             const storeRead = sm.getBranch().find((entry) => entry.type === "message" && entry.message.toolCallId === "read-store");
             assert.equal(storeRead.message.content.at(-1).text.trim(), "42");
+        } else {
+            // A targetless checkpoint immediately after compaction skips the hidden continuation notice.
+            assert.equal(sm.getLabel(summary.id), "continued");
+            await session.navigateTree(summary.fromId);
+            faux.setResponses([
+                fauxAssistantMessage([fauxToolCall("context_timeline", {}, { id: "recovery-timeline" })]),
+                fauxAssistantMessage("INSPECTED"),
+            ]);
+            await session.prompt("Inspect the original path");
+            const timeline = sm.getBranch().find((entry) => entry.type === "message" && entry.message.toolCallId === "recovery-timeline");
+            assert.match(timeline.message.content[0].text, new RegExp(`${summary.id}.*off-path.*\\[SUMMARY\\].*HANDOFF`));
         }
     });
 }
+
+test("an unjoined codemode host call prevents compaction before the old run stops", { timeout: 10000 }, async (t) => {
+    let started = false, finished = false;
+    let releaseSlowCall;
+    const slowCall = new Promise((resolve) => { releaseSlowCall = resolve; });
+    const { faux, session, sm, errors } = await createHarness(t, true, async (text) => {
+        if (text !== "detached") return;
+        started = true;
+        await slowCall;
+        finished = true;
+    });
+    try {
+        faux.setResponses([fauxAssistantMessage("ANCHOR")]);
+        await session.prompt("First task");
+        sm.appendLabelChange(sm.getLeafId(), "phase-start");
+        faux.setResponses([
+            fauxAssistantMessage([fauxToolCall("codemode", { code: [
+                "await tools.context_compact({ target: 'phase-start', summary: 'HANDOFF' });",
+                "await Promise.race([tools.echo({ s: 'detached' }), tools.echo({ s: 'fast' })]);",
+            ].join("\n") }, { id: "race-script" })]),
+            fauxAssistantMessage("STAYED"),
+        ]);
+        await session.prompt("Stay on this path");
+        assert.deepEqual(errors, []);
+        assert.equal(started, true);
+        assert.equal(finished, false);
+        assert.equal(faux.getPendingResponseCount(), 0);
+        assert.equal(sm.getEntries().some((entry) => entry.type === "branch_summary"), false);
+        const notice = sm.getBranch().findLast((entry) => entry.type === "custom_message" && entry.customType === "pi-context");
+        assert.match(notice.content, /a nested tool was still running/);
+    } finally {
+        releaseSlowCall();
+    }
+});

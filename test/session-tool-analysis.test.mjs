@@ -150,6 +150,21 @@ test('actual compact branch ancestry identifies resumed, removed and retained ev
     assert.ok(!JSON.stringify(data).includes('SECRET_'));
 });
 
+test('a summary with prepended output keeps the checkpoint target in the offline report', () => {
+    const f = fixture();
+    f.assistant('target', 's');
+    f.add('label', 'target', { type: 'label', targetId: 'target', label: 'phase-start' });
+    f.assistant('compact', 'label', [call('c', 'context_compact', { target: 'phase-start' })]);
+    f.result('result', 'compact', 'c');
+    f.add('carried', 'target', { type: 'custom_message', customType: 'pi-context-codemode-output', content: 'PRIVATE_OUTPUT' });
+    f.add('summary', 'carried', { type: 'branch_summary', fromId: 'result', summary: 'Summary', details: { piContextTargetId: 'target' } });
+    const data = f.analyze();
+    assert.equal(data.compactAttempts[0].targetId, 'target');
+    assert.equal(data.compactAttempts[0].targetName, 'phase-start');
+    assert.equal(data.milestones[0].targetLine, 2);
+    assert.doesNotMatch(JSON.stringify(data), /PRIVATE_OUTPUT/);
+});
+
 test('rereads distinguish changed output, changed ranges, and failed reads; recovery stops at next compact', () => {
     const f = recoveryFixture();
     f.entries.find(entry => entry.id === 'again-result').message.content[0].text = 'new evidence';
