@@ -11,6 +11,7 @@ import {
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import registerContext from "../dist/index.js";
+import { waitForSubagents } from "../dist/subagent-wait.js";
 
 /** Use Pi's real tool runner, persistence, command dispatch, and navigation with scripted model responses. */
 async function createHarness(t, codemode, onEcho = () => delay(5)) {
@@ -156,5 +157,82 @@ test("an unjoined codemode host call prevents compaction before the old run stop
         assert.match(notice.content, /a nested tool was still running/);
     } finally {
         releaseSlowCall();
+    }
+});
+
+test("Pi waits for a background subagent and compacts only after a fresh handoff", { timeout: 10000 }, async (t) => {
+    const serviceKey = Symbol.for("@gotgenes/pi-subagents:service");
+    const previous = Object.getOwnPropertyDescriptor(globalThis, serviceKey);
+    let markWaiting, finishChild;
+    const waiting = new Promise((resolve) => { markWaiting = resolve; });
+    const child = new Promise((resolve) => { finishChild = resolve; });
+    let active = true;
+    let abortedWhileActive = false;
+    let session;
+    globalThis[serviceKey] = {
+        hasRunning: () => active,
+        waitForAll: () => {
+            // Mirror pi-subagents' parent abort listener while the child remains active.
+            session.agent.signal.addEventListener("abort", () => { abortedWhileActive = active; }, { once: true });
+            markWaiting();
+            return child;
+        },
+    };
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, serviceKey, previous);
+        else delete globalThis[serviceKey];
+    });
+    const harness = await createHarness(t, false);
+    const { faux, sm, errors } = harness;
+    session = harness.session;
+    // A child loads its own copy of pi-subagents and overwrites the global slot.
+    globalThis[serviceKey] = { hasRunning: () => false, waitForAll: async () => {} };
+
+    faux.setResponses([fauxAssistantMessage("ANCHOR")]);
+    await session.prompt("First task");
+    sm.appendLabelChange(sm.getLeafId(), "phase-start");
+    faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("context_compact", { target: "phase-start", summary: "STALE_HANDOFF" })]),
+        (context) => {
+            const messages = JSON.stringify(context.messages);
+            assert.match(messages, /Collect their results before retrying/);
+            assert.match(messages, /SUBAGENT_RESULT/);
+            assert.equal(sm.getEntries().some((entry) => entry.type === "branch_summary"), false);
+            return fauxAssistantMessage([fauxToolCall("context_compact", { target: "phase-start", summary: "FRESH_HANDOFF" })]);
+        },
+        fauxAssistantMessage("CONTINUED"),
+    ]);
+    const run = session.prompt("Compact with a child running");
+    try {
+        assert.equal(await Promise.race([waiting.then(() => "waiting"), run.then(() => "settled")]), "waiting");
+        assert.equal(faux.getPendingResponseCount(), 2);
+        assert.equal(session.agent.signal.aborted, false);
+        // The child's outcome arrives on the original path before the parent writes the second summary.
+        await session.sendCustomMessage({ customType: "subagent-notification", content: "SUBAGENT_RESULT", display: true }, { triggerTurn: false });
+    } finally {
+        active = false;
+        finishChild();
+        await run;
+    }
+    for (let attempt = 0; attempt < 160 && faux.getPendingResponseCount() > 0 && !errors.length; attempt++) await delay(20);
+    await session.waitForIdle();
+    assert.deepEqual(errors, []);
+    assert.equal(abortedWhileActive, false);
+    assert.equal(faux.getPendingResponseCount(), 0);
+    const summaries = sm.getEntries().filter((entry) => entry.type === "branch_summary");
+    assert.equal(summaries.length, 1);
+    assert.match(summaries[0].summary, /FRESH_HANDOFF/);
+});
+
+test("interrupting the compaction wait releases the parent boundary without waiting for the child", { timeout: 2000 }, async () => {
+    let finishChild;
+    const child = new Promise((resolve) => { finishChild = resolve; });
+    const signal = new AbortController();
+    const waiting = waitForSubagents({ hasRunning: () => true, waitForAll: () => child }, signal.signal);
+    try {
+        signal.abort();
+        await waiting;
+    } finally {
+        finishChild();
     }
 });

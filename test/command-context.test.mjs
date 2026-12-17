@@ -293,6 +293,27 @@ test("queued user input prevents a run abort and leaves the branch active", asyn
     assert.match(h.notifications[0][0], /new input is queued/);
 });
 
+test("disabling ACM releases a pending subagent wait without stopping the child", { timeout: 2000 }, async (t) => {
+    const key = Symbol.for("@gotgenes/pi-subagents:service");
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    let finishChild;
+    const child = new Promise((resolve) => { finishChild = resolve; });
+    globalThis[key] = { hasRunning: () => true, waitForAll: () => child };
+    t.after(() => {
+        finishChild();
+        if (previous) Object.defineProperty(globalThis, key, previous);
+        else delete globalThis[key];
+    });
+
+    const h = createHarness();
+    await h.compact();
+    const boundary = h.emit("turn_end");
+    await h.manual("disable");
+    await boundary;
+    await h.emit("agent_end");
+    assert.deepEqual(h.operations, [], "no abort, branch switch, or continuation");
+});
+
 test("duplicate compact requests invalidate the entire step even if the second error is caught", async () => {
     const h = createHarness();
     await h.compact();
