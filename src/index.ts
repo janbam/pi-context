@@ -21,6 +21,7 @@ import {
     type AcmSessionState,
 } from "./acm.js";
 import { CodemodeStoreEntryType, collectCompactOutput, compactStoreDelta, findCompactRequest, hasUnfinishedTools } from "./compact-step.js";
+import { getSubagentsService, waitForSubagents, type SubagentsService } from "./subagent-wait.js";
 import {
     describeHistoryInterval,
     estimateHistoryTokens,
@@ -148,6 +149,8 @@ type CompactRequest = Static<typeof ContextCompactParams> & {
     toolCallId: string;
     parentCallId?: string;
     invalidated?: boolean;
+    /** Releases a pending scheduler wait if this request is dropped. */
+    subagentWait?: AbortController;
     step?: {
         resultIds: ReadonlySet<string>;
         backupId: string;
@@ -164,9 +167,16 @@ export default function (pi: ExtensionAPI) {
     let runtimeActive = true;
     let commandCtx: ExtensionCommandContext | null = null;
     let compactRequest: CompactRequest | null = null;
+    let subagentsService: SubagentsService | undefined;
     let pendingCommandContext: Promise<ExtensionCommandContext> | null = null;
     let resolveCommandContext: ((ctx: ExtensionCommandContext) => void) | undefined;
     let rejectCommandContext: ((error: Error) => void) | undefined;
+
+    /** Discard the handoff and release any wait that still holds the parent turn boundary. */
+    const clearCompactRequest = (): void => {
+        compactRequest?.subagentWait?.abort();
+        compactRequest = null;
+    };
 
     /** Inject an extension notification through Pi's user-role custom-message boundary. */
     const sendSystemNotification = (content: string): void => {
@@ -248,7 +258,7 @@ export default function (pi: ExtensionAPI) {
             const nextEnabled = action === "enable";
             const stateChanged = nextEnabled !== acmEnabled;
             acmEnabled = nextEnabled;
-            if (!nextEnabled) compactRequest = null;
+            if (!nextEnabled) clearCompactRequest();
 
             // Effective changes persist and swap the tool loadout for the next model request.
             if (stateChanged) {
@@ -269,7 +279,9 @@ export default function (pi: ExtensionAPI) {
         // context_compact reacquires the command context lazily.
         runtimeActive = true;
         commandCtx = null;
-        compactRequest = null;
+        clearCompactRequest();
+        // Child sessions may also load pi-subagents and replace the process-global slot.
+        subagentsService = getSubagentsService();
 
         const persistedState = ctx.sessionManager.getSessionState<AcmSessionState>(AcmSessionStateKey);
         const persistedEnabled = readAcmEnabled(persistedState);
@@ -295,7 +307,8 @@ export default function (pi: ExtensionAPI) {
         // Invalidate deferred navigation work and pending acquisition before Pi tears down this runtime.
         runtimeActive = false;
         commandCtx = null;
-        compactRequest = null;
+        clearCompactRequest();
+        subagentsService = undefined;
         rejectCommandContext?.(new Error("context_compact: session closed while acquiring command context."));
     });
 
@@ -619,14 +632,14 @@ export default function (pi: ExtensionAPI) {
         },
     });
 
-    pi.on("turn_end", (event, ctx) => {
+    pi.on("turn_end", async (event, ctx) => {
         const request = compactRequest;
         // The intentional stop can emit a second, empty turn_end. The sealed batch still owns the switch.
         if (!request || request.step) return;
 
         // Never stop the run on an interrupted, ambiguous, or superseded tool step.
         const cancel = (reason: string) => {
-            compactRequest = null;
+            clearCompactRequest();
             const message = `context_compact cancelled: ${reason}`;
             ctx.ui.notify(message, "warning");
             return { entries: [...event.entries, {
@@ -643,6 +656,27 @@ export default function (pi: ExtensionAPI) {
         const output = collectCompactOutput(event, request.toolCallId, request.parentCallId);
         if (!output) return cancel("the requesting tool did not finish with a verifiable compact result.");
 
+        // A parent abort and tree navigation can both stop background children. Let their
+        // outcomes reach the original conversation before the model writes another handoff.
+        const subagents = subagentsService;
+        if (subagents?.hasRunning()) {
+            const parentSignal = ctx.signal;
+            const controller = new AbortController();
+            request.subagentWait = controller;
+            const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+            ctx.ui.notify("Compaction is waiting for running or queued subagents.", "info");
+            try {
+                await waitForSubagents(subagents, signal);
+            } catch (error) {
+                if (compactRequest !== request) return;
+                return cancel(`waiting for subagents failed: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            if (compactRequest !== request) return;
+            return cancel(signal.aborted
+                ? "the wait for background subagents was interrupted."
+                : "subagents finished after the handoff was written. Collect their results before retrying with an updated summary.");
+        }
+
         // Pi has already persisted the batch. Stop its next model request so tree navigation can run idle.
         request.step = {
             resultIds: new Set(event.toolResultEntryIds),
@@ -658,7 +692,7 @@ export default function (pi: ExtensionAPI) {
         const sm = ctx.sessionManager as SessionManager;
         const requestedCompaction = compactRequest;
         const activeCommandCtx = commandCtx;
-        compactRequest = null;
+        clearCompactRequest();
         const step = requestedCompaction.step;
         if (!step) return;
 
@@ -676,10 +710,14 @@ export default function (pi: ExtensionAPI) {
                 if (!runtimeActive || !acmEnabled || commandCtx !== activeCommandCtx) return;
 
                 const branch = sm.getBranch();
-                if (activeCommandCtx.hasPendingMessages() || didConversationAdvance(branch, requestedCompaction.requestLeaf, step.resultIds)) {
-                    activeCommandCtx.ui.notify("context_compact cancelled: conversation advanced before compaction completed.", "warning");
+                // Work admitted while the old run settled also belongs to the original branch.
+                const advanced = activeCommandCtx.hasPendingMessages() || didConversationAdvance(branch, requestedCompaction.requestLeaf, step.resultIds);
+                const blocker = subagentsService?.hasRunning() ? "background subagent work started before the branch switch."
+                    : advanced ? "conversation advanced before compaction completed." : undefined;
+                if (blocker) {
+                    activeCommandCtx.ui.notify(`context_compact cancelled: ${blocker}`, "warning");
                     sendSystemNotification([
-                        "context_compact cancelled: conversation advanced before the summary branch was created.",
+                        `context_compact cancelled: ${blocker}`,
                         "No compaction was applied; continue from the current path. If still useful, inspect timeline and retry with an updated summary.",
                     ].join("\n"));
                     return;
