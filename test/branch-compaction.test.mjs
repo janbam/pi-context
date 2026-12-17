@@ -224,6 +224,47 @@ test("Pi waits for a background subagent and compacts only after a fresh handoff
     assert.match(summaries[0].summary, /FRESH_HANDOFF/);
 });
 
+test("codemode context_checkpoint skips the in-flight assistant call so rollback leaves no unanswered toolCall", { timeout: 10000 }, async (t) => {
+    const { faux, session, sm, errors } = await createHarness(t, true);
+    faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("codemode", { code: "text(await tools.echo({ s: 'STEP1' }));" }, { id: "step1" })]),
+        fauxAssistantMessage([fauxToolCall("codemode", { code: [
+            "text(await tools.echo({ s: 'STEP2' }));",
+            "text(await tools.context_checkpoint({ name: 'after-step1' }));",
+        ].join("\n") }, { id: "step2" })]),
+        fauxAssistantMessage("DONE"),
+    ]);
+    await session.prompt("Run two codemode steps");
+    assert.deepEqual(errors, []);
+
+    const step1Result = sm.getBranch().find((entry) => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolCallId === "step1");
+    const step2Assistant = sm.getBranch().find((entry) => entry.type === "message" && entry.message.role === "assistant" && entry.message.content.some((c) => c.type === "toolCall" && c.id === "step2"));
+    assert.ok(step1Result, "step1 toolResult exists");
+    assert.ok(step2Assistant, "step2 assistant exists");
+    // Checkpoint created inside step2 must anchor on the completed step1 toolResult, not the in-flight step2 assistant call.
+    assert.equal(sm.getLabel(step1Result.id), "after-step1");
+    assert.equal(sm.getLabel(step2Assistant.id), undefined);
+
+    // Compacting back to that checkpoint must not leave any unanswered toolCall on the new branch.
+    let continuation;
+    faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("codemode", { code: "text(await tools.context_compact({ target: 'after-step1', summary: 'BACK_TO_STEP1' }));" }, { id: "compact-call" })]),
+        (context) => {
+            continuation = context.messages;
+            return fauxAssistantMessage("RESUMED");
+        },
+    ]);
+    await session.prompt("Roll back to after-step1");
+    for (let attempt = 0; attempt < 160 && faux.getPendingResponseCount() > 0 && !errors.length; attempt++) await delay(20);
+    await session.waitForIdle();
+    assert.deepEqual(errors, []);
+    assert.equal(faux.getPendingResponseCount(), 0);
+    const toolResults = continuation.filter((m) => m.role === "toolResult");
+    assert.equal(toolResults.some((m) => m.isError && JSON.stringify(m.content).includes("No result provided")), false);
+    assert.equal(toolResults.some((m) => m.toolCallId === "step2"), false);
+    assert.equal(toolResults.some((m) => m.toolCallId === "step1"), true);
+});
+
 test("interrupting the compaction wait releases the parent boundary without waiting for the child", { timeout: 2000 }, async () => {
     let finishChild;
     const child = new Promise((resolve) => { finishChild = resolve; });

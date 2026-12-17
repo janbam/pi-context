@@ -326,9 +326,28 @@ export default function (pi: ExtensionAPI) {
             let id = params.target ? resolveTargetId(sm, params.target) : undefined;
 
             if (!id) {
-                // Auto-resolve: Find the last interesting node to checkpoint.
-                // We skip ToolResults that look awkward when checkpointed and internal-only assistant messages that look empty.
+                // Auto-resolve: Find the last completed, interesting node to checkpoint.
+                // Skip private entries, internal-only steps, and any in-flight tool batch (e.g.
+                // codemode/exec running context_checkpoint before its toolResult is persisted)
+                // so rolling back to the checkpoint never leaves an unanswered toolCall.
                 const branch = sm.getBranch();
+                const answeredToolCallIds = new Set<string>();
+                for (const entry of branch) {
+                    if (entry.type === "message" && entry.message.role === "toolResult") {
+                        answeredToolCallIds.add(entry.message.toolCallId);
+                    }
+                }
+                const incompleteCallIds = new Set<string>();
+                for (const entry of branch) {
+                    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+                    const callIds = entry.message.content
+                        .filter((block): block is ToolCall => block.type === "toolCall")
+                        .map((call) => call.id);
+                    if (callIds.some((callId) => !answeredToolCallIds.has(callId))) {
+                        for (const callId of callIds) incompleteCallIds.add(callId);
+                    }
+                }
+
                 for (let i = branch.length - 1; i >= 0; i--) {
                     const entry = branch[i];
 
@@ -339,19 +358,20 @@ export default function (pi: ExtensionAPI) {
                     // 1. Check ToolResults
                     if (entry.type === 'message' && entry.message.role === 'toolResult') {
                         const tr = entry.message as any;
-                        if (isInternal(tr.toolName)) continue;
+                        if (isInternal(tr.toolName) || incompleteCallIds.has(tr.toolCallId)) continue;
 
-                        // Public tool result is a valid target
+                        // Public tool result from a completed step is a valid target
                         id = entry.id;
                         break;
                     }
 
-                    // 2. Check Assistant messages for visibility
+                    // 2. Check Assistant messages for visibility and completion
                     if (entry.type === 'message' && entry.message.role === 'assistant') {
                         const m = entry.message;
                         const hasInternalTool = m.content.some(c => c.type === 'toolCall' && isInternal(c.name));
+                        const hasUnansweredTool = m.content.some(c => c.type === 'toolCall' && !answeredToolCallIds.has(c.id));
 
-                        if (hasInternalTool) continue;
+                        if (hasInternalTool || hasUnansweredTool) continue;
                     }
 
                     id = entry.id;
