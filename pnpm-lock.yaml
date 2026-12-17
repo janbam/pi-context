@@ -23,11 +23,17 @@ importers:
         specifier: link:../../pi-mono/packages/tui
         version: link:../../pi-mono/packages/tui
     devDependencies:
+      typebox:
+        specifier: 1.3.27
+        version: 1.3.27
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
 
 packages:
+
+  typebox@1.3.27:
+    resolution: {integrity: sha512-zu+jc1pcy4UiNThxikUr36f0Rybk9PEeCg/NE6adeWr/SKsdNO4EzZHYRDlv2YCVAfj3Odq3dESSo/jNyoBXzA==}
 
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
@@ -35,5 +41,7 @@ packages:
     hasBin: true
 
 snapshots:
+
+  typebox@1.3.27: {}
 
   typescript@5.9.3: {}

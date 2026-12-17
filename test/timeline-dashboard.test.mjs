@@ -20,6 +20,7 @@ for (const checkpoint of [undefined, "review-start"]) {
         const result = await tools.get("context_timeline").execute("timeline", {}, undefined, undefined, {
             sessionManager: {
                 getBranch: () => entries,
+                getEntries: () => entries,
                 getLeafId: () => "bbbbbbbb",
                 getChildren: () => [],
                 getLabel: (id) => id === "aaaaaaaa" ? checkpoint : undefined,

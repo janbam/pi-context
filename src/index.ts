@@ -2,15 +2,15 @@ import {
     type ExtensionAPI,
     type SessionManager,
     type SessionEntry,
+    type SessionTreeNode,
     type ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-    Type,
-    type Static,
     type TextContent,
     type ImageContent,
     type ToolCall,
 } from "@earendil-works/pi-ai";
+import { Type, type Static } from "typebox";
 import {
     AcmSessionStateKey,
     applyAcmToolLoadout,
@@ -20,20 +20,17 @@ import {
     resolveAcmAction,
     type AcmSessionState,
 } from "./acm.js";
+import { CodemodeStoreEntryType, collectCompactOutput, compactStoreDelta, findCompactRequest, hasUnfinishedTools } from "./compact-step.js";
 import {
     describeHistoryInterval,
+    estimateHistoryTokens,
     formatContextUsage,
+    formatTokens,
     isContextTool as isInternal,
     parseCheckpointPhase,
+    RetainedCompactOutputType,
     wrapSystemNotification,
 } from "./utils.js";
-
-// Define missing types locally as they are not exported from the main entry point
-interface SessionTreeNode {
-    entry: SessionEntry;
-    children: SessionTreeNode[];
-    label?: string;
-}
 
 const PiContextCustomMessageType = "pi-context";
 /** Private command dispatched only to acquire session-bound navigation context; `/acm` would toggle state. */
@@ -48,14 +45,13 @@ const PassiveCompactionEntryTypes = new Set<SessionEntry["type"]>([
 ]);
 
 /**
- * Detect conversation advancement since the compact request, not agent_end.
- * Only passive entries, this tool's successful result, and an empty abort
- * boundary are safe to omit from the already-written handoff summary.
+ * Detect contextual entries outside the verified compact step, even if a hook
+ * appended them before `turn_end`. Passive records and the abort marker are safe.
  */
 export const didConversationAdvance = (
     branch: readonly SessionEntry[],
     requestLeaf: string | null,
-    compactToolCallId?: string,
+    stepResultIds: ReadonlySet<string> = new Set(),
 ): boolean => {
     if (!requestLeaf) return true;
 
@@ -63,11 +59,9 @@ export const didConversationAdvance = (
     if (requestIndex === -1) return true;
 
     return branch.slice(requestIndex + 1).some((entry) => {
-        if (PassiveCompactionEntryTypes.has(entry.type)) return false;
-        if (compactToolCallId && entry.type === "message") {
+        if (PassiveCompactionEntryTypes.has(entry.type) || stepResultIds.has(entry.id)) return false;
+        if (entry.type === "message") {
             const message = entry.message;
-            if (message.role === "toolResult" && message.toolName === "context_compact" &&
-                message.toolCallId === compactToolCallId && !message.isError) return false;
             if (message.role === "assistant" && message.content.length === 0 &&
                 (message.stopReason === "aborted" ||
                     (message.stopReason === "error" && message.errorMessage === "This operation was aborted"))) return false;
@@ -94,25 +88,36 @@ export const anchorAfterInitialSystemMessage = (branch: readonly SessionEntry[],
     return between.every((entry) => PassiveCompactionEntryTypes.has(entry.type)) ? branch[systemIndex].id : targetId;
 };
 
-const resolveTargetId = (sm: SessionManager, target: string): string => {
-    if (target.toLowerCase() === "root") {
-        const tree = sm.getTree();
-        return tree.length > 0 ? tree[0].entry.id : target;
+/** Prefer the newest matching checkpoint on the active path, then search other paths. */
+const findCheckpoint = (sm: SessionManager, name: string): string | undefined => {
+    const branch = sm.getBranch();
+    for (let index = branch.length - 1; index >= 0; index--) {
+        if (sm.getLabel(branch[index].id) === name) return branch[index].id;
     }
 
-    // If it already looks like an ID, keep it.
-    if (/^[0-9a-f]{8,}$/i.test(target)) return target;
-
-    // Iterative DFS to avoid call stack overflows on deep histories.
-    const stack: SessionTreeNode[] = [...(sm.getTree() as unknown as SessionTreeNode[])];
+    // Keep checkpoints on other branches discoverable without recursing on long paths.
+    const stack: SessionTreeNode[] = [...sm.getTree()];
     while (stack.length > 0) {
         const n = stack.pop()!;
-        if (sm.getLabel(n.entry.id) === target) return n.entry.id;
-        if (n.children?.length) stack.push(...n.children);
+        if (sm.getLabel(n.entry.id) === name) return n.entry.id;
+        stack.push(...n.children);
     }
+};
 
-    // Fallback: let SessionManager deal with invalid targets downstream.
-    return target;
+/** Resolve checkpoint names before raw IDs, including hex-like checkpoint names. */
+const resolveTargetId = (sm: SessionManager, target: string): string => {
+    if (target.toLowerCase() === "root") return sm.getBranch()[0]?.id ?? target;
+    return findCheckpoint(sm, target) ?? target;
+};
+
+/** Reserve names that identify exactly one checkpoint, including pending backups. */
+const checkpointNameError = (sm: SessionManager, name: string, pendingName?: string): string | undefined => {
+    if (!name.trim()) return "Checkpoint name must not be empty.";
+    if (name.toLowerCase() === "root") return "Checkpoint name 'root' is reserved.";
+    if (sm.getEntry(name)) return `Checkpoint name '${name}' is already an entry ID.`;
+    const existing = findCheckpoint(sm, name);
+    if (existing) return `Checkpoint '${name}' already exists at ${existing}.`;
+    if (name === pendingName) return `Checkpoint '${name}' is reserved for a pending compaction backup.`;
 };
 
 const ContextTimelineDescription = "Inspect the active conversation path as a structural map: checkpoints, summaries/compactions, branch points, user turns, and current position. Use when orientation or compact target selection depends on the shape of history. Folded intervals show historical token estimates, not reclaimable space.";
@@ -134,13 +139,20 @@ const ContextCheckpointParams = Type.Object({
     target: Type.Optional(Type.String({ description: "Optional history node ID or checkpoint name to label. Defaults to the current meaningful position near the conversation head." })),
 });
 
+/** A request staged by the compact call and sealed only after the full batch persists. */
 type CompactRequest = Static<typeof ContextCompactParams> & {
     tid: string;
-    enrichedMessage: string;
     usageBeforeText: string;
     /** Assistant entry holding the compact tool call; advancement is measured from here. */
     requestLeaf: string;
     toolCallId: string;
+    parentCallId?: string;
+    invalidated?: boolean;
+    step?: {
+        resultIds: ReadonlySet<string>;
+        backupId: string;
+        output: (TextContent | ImageContent)[];
+    };
 };
 
 export default function (pi: ExtensionAPI) {
@@ -287,23 +299,6 @@ export default function (pi: ExtensionAPI) {
         rejectCommandContext?.(new Error("context_compact: session closed while acquiring command context."));
     });
 
-    // Helper: Check if a checkpoint name already exists in the tree
-    // Iterative DFS to avoid call stack overflows on deep histories.
-    // Push children in reverse order to preserve left-to-right pre-order semantics.
-    const findCheckpointInTree = (sm: SessionManager, nodes: SessionTreeNode[], checkpointName: string): string | null => {
-        const stack: SessionTreeNode[] = [...nodes].reverse();
-        while (stack.length > 0) {
-            const n = stack.pop()!;
-            if (sm.getLabel(n.entry.id) === checkpointName) return n.entry.id;
-            if (n.children?.length) {
-                for (let i = n.children.length - 1; i >= 0; i--) {
-                    stack.push(n.children[i]);
-                }
-            }
-        }
-        return null;
-    };
-
     pi.registerTool({
         name: "context_checkpoint",
         label: "Context Checkpoint",
@@ -312,17 +307,8 @@ export default function (pi: ExtensionAPI) {
         async execute(_id, params: Static<typeof ContextCheckpointParams>, _signal, _onUpdate, ctx) {
             const sm = ctx.sessionManager as SessionManager;
 
-            // Deduplication check: ensure checkpoint name is unique
-            const existingCheckpointId = findCheckpointInTree(sm, sm.getTree(), params.name);
-            if (existingCheckpointId) {
-                return {
-                    content: [{
-                        type: "text",
-                        text: `Error: Checkpoint '${params.name}' already exists at ${existingCheckpointId}. Checkpoint names must be unique. Use a different name or remove the existing one first.`
-                    }],
-                    details: {}
-                };
-            }
+            const nameError = checkpointNameError(sm, params.name, compactRequest?.backupCheckpoint);
+            if (nameError) throw new Error(nameError);
 
             let id = params.target ? resolveTargetId(sm, params.target) : undefined;
 
@@ -332,6 +318,10 @@ export default function (pi: ExtensionAPI) {
                 const branch = sm.getBranch();
                 for (let i = branch.length - 1; i >= 0; i--) {
                     const entry = branch[i];
+
+                    // Private continuation notices and bookkeeping are not useful timeline anchors.
+                    if (entry.type === "custom" || entry.type === "label" ||
+                        (entry.type === "custom_message" && entry.customType !== RetainedCompactOutputType)) continue;
 
                     // 1. Check ToolResults
                     if (entry.type === 'message' && entry.message.role === 'toolResult') {
@@ -348,10 +338,7 @@ export default function (pi: ExtensionAPI) {
                         const m = entry.message;
                         const hasInternalTool = m.content.some(c => c.type === 'toolCall' && isInternal(c.name));
 
-                        if (!hasInternalTool) {
-                            id = entry.id;
-                            break;
-                        }
+                        if (hasInternalTool) continue;
                     }
 
                     id = entry.id;
@@ -361,6 +348,10 @@ export default function (pi: ExtensionAPI) {
                 if (!id) id = sm.getLeafId() ?? "";
             }
 
+            // A Pi entry has one label. Keep existing recovery anchors intact.
+            if (!sm.getEntry(id)) throw new Error(`Target ${id} was not found.`);
+            const existing = sm.getLabel(id);
+            if (existing) throw new Error(`Entry ${id} already has checkpoint '${existing}'.`);
             pi.setLabel(id, params.name);
             return {
                 content: [{
@@ -387,16 +378,31 @@ export default function (pi: ExtensionAPI) {
             const backboneIds = new Set(branch.map((e) => e.id));
             const sequence: SessionEntry[] = [];
 
+            // Index summaries with prepended output/store entries by their logical branch target.
+            const stagedSummaries = new Map<string, SessionEntry[]>();
+            const stagedSummaryIds = new Set<string>();
+            for (const entry of sm.getEntries()) {
+                if (entry.type !== "branch_summary" || backboneIds.has(entry.id)) continue;
+                const targetId = (entry.details as { piContextTargetId?: string } | undefined)?.piContextTargetId;
+                if (!targetId || targetId === entry.parentId || !backboneIds.has(targetId)) continue;
+                const summaries = stagedSummaries.get(targetId) ?? [];
+                summaries.push(entry);
+                stagedSummaries.set(targetId, summaries);
+                stagedSummaryIds.add(entry.id);
+            }
+
             branch.forEach((entry) => {
                 sequence.push(entry);
 
                 // Preserve side-summary logic: Show branch summaries/compactions that are off-path
                 const children = sm.getChildren(entry.id);
                 children.forEach((child) => {
-                    if ((child.type === "branch_summary" || child.type === "compaction") && !backboneIds.has(child.id)) {
+                    if ((child.type === "branch_summary" || child.type === "compaction") &&
+                        !backboneIds.has(child.id) && !stagedSummaryIds.has(child.id)) {
                         sequence.push(child);
                     }
                 });
+                sequence.push(...(stagedSummaries.get(entry.id) ?? []));
             });
 
             const getMsgContent = (entry: SessionEntry): string => {
@@ -406,6 +412,9 @@ export default function (pi: ExtensionAPI) {
                 }
                 if (entry.type === "label") {
                     return `checkpoint: ${entry.label}`;
+                }
+                if (entry.type === "custom_message" && entry.customType === RetainedCompactOutputType) {
+                    return `(retained tool output · ~${formatTokens(estimateHistoryTokens(entry))} tokens)`;
                 }
 
                 if (entry.type === "message") {
@@ -475,6 +484,7 @@ export default function (pi: ExtensionAPI) {
 
                 // 3. Structural Milestones (Summaries)
                 if (entry.type === 'branch_summary' || entry.type === 'compaction') return true;
+                if (entry.type === "custom_message" && entry.customType === RetainedCompactOutputType) return true;
 
                 // 4. Branch Points (Forks)
                 if (sm.getChildren(entry.id).length > 1) return true;
@@ -510,7 +520,7 @@ export default function (pi: ExtensionAPI) {
                 if (!visibleSequenceIds.has(entry.id)) {
                     // Off-path summaries never contribute to active-path intervals.
                     if (backboneIds.has(entry.id) && entry.type !== "custom" && entry.type !== "label" &&
-                        entry.type !== "custom_message") hiddenEntries.push(entry);
+                        (entry.type !== "custom_message" || entry.customType === RetainedCompactOutputType)) hiddenEntries.push(entry);
                     return;
                 }
 
@@ -533,6 +543,8 @@ export default function (pi: ExtensionAPI) {
                                     : "TOOL";
                 } else if (entry.type === "branch_summary" || entry.type === "compaction") {
                     role = "SUMMARY";
+                } else if (entry.type === "custom_message" && entry.customType === RetainedCompactOutputType) {
+                    role = "TOOL";
                 }
 
                 // hide custom messages
@@ -568,13 +580,9 @@ export default function (pi: ExtensionAPI) {
         description: ContextCompactDescription,
         parameters: ContextCompactParams,
         async execute(_id, params: Static<typeof ContextCompactParams>, _signal, _onUpdate, ctx) {
-            // Anchor at the assistant message containing this summary, not the
-            // current leaf: sibling tools/hooks may already have appended entries.
-            const requestLeaf = [...ctx.sessionManager.getBranch()].reverse().find((entry) =>
-                entry.type === "message" && entry.message.role === "assistant" &&
-                entry.message.content.some((block) => block.type === "toolCall" && block.id === _id),
-            )?.id;
-            if (!requestLeaf) {
+            // A nested tool call belongs to the outer assistant step, which can still be running.
+            const request = findCompactRequest(ctx.sessionManager.getBranch(), _id);
+            if (!request) {
                 throw new Error("context_compact: cannot locate the requesting tool call in session history.");
             }
             // The tool is inactive while disabled, but a call already in flight can outlive /acm disable.
@@ -588,38 +596,59 @@ export default function (pi: ExtensionAPI) {
             }
 
             const sm = ctx.sessionManager as SessionManager;
-            const usageBeforeText = formatContextUsage(ctx.getContextUsage());
-
-            // Named targets resolve first; anything before the prompt head (e.g. root) branches at it.
-            const tid = anchorAfterInitialSystemMessage(sm.getBranch(), resolveTargetId(sm, params.target));
-
-            const currentLeaf = sm.getLeafId();
-            if (currentLeaf === tid) {
-                return { content: [{ type: "text", text: `Already at target ${tid}` }], details: {} };
+            if (compactRequest?.requestLeaf === request.requestLeaf) {
+                compactRequest.invalidated = true;
+                throw new Error("context_compact: only one compact request is allowed per step.");
             }
-            if (params.backupCheckpoint && currentLeaf) {
-                pi.setLabel(currentLeaf, params.backupCheckpoint);
+            // Validate before scheduling, and keep the original prompt head on the new path.
+            const branch = sm.getBranch();
+            const tid = anchorAfterInitialSystemMessage(branch, resolveTargetId(sm, params.target));
+            if (!sm.getEntry(tid)) throw new Error(`context_compact: target ${params.target} was not found.`);
+            const targetIndex = branch.findIndex((entry) => entry.id === tid);
+            if (targetIndex < 0 || targetIndex >= branch.findIndex((entry) => entry.id === request.requestLeaf)) {
+                throw new Error(`context_compact: target ${params.target} must precede this step on the active path.`);
             }
-            const currentLabel = currentLeaf ? sm.getLabel(currentLeaf) : undefined;
-            const origin = currentLabel ? `checkpoint: ${currentLabel}` : (currentLeaf || "unknown");
-
-            const enrichedMessage = `(handoff summary from ${origin})\n${params.summary}`;
-
+            const backupError = params.backupCheckpoint === undefined ? undefined : checkpointNameError(sm, params.backupCheckpoint);
+            if (backupError) throw new Error(`context_compact: backupCheckpoint: ${backupError}`);
             compactRequest = {
-                ...params,
-                tid,
-                enrichedMessage,
-                usageBeforeText,
-                requestLeaf,
-                toolCallId: _id,
+                ...params, ...request, tid, toolCallId: _id,
+                usageBeforeText: formatContextUsage(ctx.getContextUsage()),
             };
 
             return { content: [{ type: "text", text: "compact start" }], details: {} };
         },
     });
 
-    pi.on("turn_end", async (_event, ctx) => {
-        if (!compactRequest) return;
+    pi.on("turn_end", (event, ctx) => {
+        const request = compactRequest;
+        // The intentional stop can emit a second, empty turn_end. The sealed batch still owns the switch.
+        if (!request || request.step) return;
+
+        // Never stop the run on an interrupted, ambiguous, or superseded tool step.
+        const cancel = (reason: string) => {
+            compactRequest = null;
+            const message = `context_compact cancelled: ${reason}`;
+            ctx.ui.notify(message, "warning");
+            return { entries: [...event.entries, {
+                type: "custom_message" as const, customType: PiContextCustomMessageType,
+                content: wrapSystemNotification(`${message}\nContinue on the current path.`), display: false,
+            }] };
+        };
+        if (ctx.signal?.aborted || event.outcome !== "completed" || event.messageEntryId !== request.requestLeaf) {
+            return cancel("the requesting step did not complete normally.");
+        }
+        if (request.invalidated) return cancel("more than one compact request was made.");
+        if (ctx.hasPendingMessages()) return cancel("new input is queued.");
+        if (hasUnfinishedTools(event.toolResults)) return cancel("a nested tool was still running when its parent finished. Await all nested calls before retrying.");
+        const output = collectCompactOutput(event, request.toolCallId, request.parentCallId);
+        if (!output) return cancel("the requesting tool did not finish with a verifiable compact result.");
+
+        // Pi has already persisted the batch. Stop its next model request so tree navigation can run idle.
+        request.step = {
+            resultIds: new Set(event.toolResultEntryIds),
+            backupId: event.toolResultEntryIds.at(-1) ?? event.messageEntryId,
+            output,
+        };
         ctx.abort();
     });
 
@@ -630,6 +659,8 @@ export default function (pi: ExtensionAPI) {
         const requestedCompaction = compactRequest;
         const activeCommandCtx = commandCtx;
         compactRequest = null;
+        const step = requestedCompaction.step;
+        if (!step) return;
 
         // `agent_end` is emitted before the core Agent is actually idle. If we
         // trigger a system notification inside this handler, pi still sees an
@@ -645,7 +676,7 @@ export default function (pi: ExtensionAPI) {
                 if (!runtimeActive || !acmEnabled || commandCtx !== activeCommandCtx) return;
 
                 const branch = sm.getBranch();
-                if (didConversationAdvance(branch, requestedCompaction.requestLeaf, requestedCompaction.toolCallId)) {
+                if (activeCommandCtx.hasPendingMessages() || didConversationAdvance(branch, requestedCompaction.requestLeaf, step.resultIds)) {
                     activeCommandCtx.ui.notify("context_compact cancelled: conversation advanced before compaction completed.", "warning");
                     sendSystemNotification([
                         "context_compact cancelled: conversation advanced before the summary branch was created.",
@@ -654,25 +685,53 @@ export default function (pi: ExtensionAPI) {
                     return;
                 }
 
-                const nid = sm.branchWithSummary(requestedCompaction.tid, requestedCompaction.enrichedMessage);
-                // branchWithSummary advances the leaf to the summary entry. Reset
-                // it so navigateTree(nid) can rebuild agent state instead of
-                // returning early as a no-op.
-                sm.branch(requestedCompaction.tid);
-                await activeCommandCtx.navigateTree(nid, {
-                    summarize: false,
-                });
+                // Label the completed old path. An intervening checkpoint must not get overwritten.
+                if (requestedCompaction.backupCheckpoint) {
+                    const backupError = checkpointNameError(sm, requestedCompaction.backupCheckpoint);
+                    if (backupError) throw new Error(`backupCheckpoint: ${backupError}`);
+                    if (sm.getLabel(step.backupId)) throw new Error(`Entry ${step.backupId} already has a checkpoint.`);
+                    pi.setLabel(step.backupId, requestedCompaction.backupCheckpoint);
+                }
+                const originalLeaf = sm.getLeafId()!;
+                const backup = requestedCompaction.backupCheckpoint;
+                const origin = backup ? `checkpoint: ${backup}` : originalLeaf;
+                const summary = `(handoff summary from ${origin})\n${requestedCompaction.summary}`;
+
+                // Copy task output and the codemode state delta as new entries. Preserve the old path
+                // as the summary's source and as the live path until native navigation accepts the switch.
+                const storeDelta = compactStoreDelta(branch, requestedCompaction.tid);
+                let nid: string;
+                try {
+                    sm.branch(requestedCompaction.tid);
+                    if (step.output.length) {
+                        sm.appendCustomMessageEntry(RetainedCompactOutputType, [
+                            { type: "text", text: "Output from tools that completed alongside context_compact. Their operations have already run." },
+                            ...step.output,
+                        ], false, { requestEntryId: requestedCompaction.requestLeaf });
+                    }
+                    if (storeDelta) sm.appendCustomEntry(CodemodeStoreEntryType, storeDelta);
+                    const target = sm.getLeafId()!;
+                    sm.branch(originalLeaf);
+                    nid = sm.branchWithSummary(target, summary, { piContextTargetId: requestedCompaction.tid });
+                } finally {
+                    sm.branch(originalLeaf);
+                }
+                const navigation = await activeCommandCtx.navigateTree(nid, { summarize: false });
+                if (!runtimeActive || !acmEnabled || commandCtx !== activeCommandCtx) return;
+                if (navigation.cancelled) throw new Error("tree navigation was cancelled; the original path was retained.");
 
                 const usageAfter = activeCommandCtx.getContextUsage();
                 activeCommandCtx.ui.notify([
                     `Compacted to ${requestedCompaction.target}${requestedCompaction.target === requestedCompaction.tid ? "" : `(${requestedCompaction.tid})`}`,
                     `Context Usage: ${requestedCompaction.usageBeforeText} -> ${formatContextUsage(usageAfter)}`,
                     `Backup checkpoint created: ${requestedCompaction.backupCheckpoint || "none"}`,
-                    `Summary: ${requestedCompaction.enrichedMessage}`,
+                    `Summary: ${summary}`,
                 ].join("\n"), "info");
 
                 sendSystemNotification(
-                    "context_compact complete. A handoff summary of your previous conversation path was injected above. Read it to understand your new state. Execute the Next Step from the summary",
+                    step.output.length
+                        ? "context_compact complete. Read the retained tool output and handoff summary above. Continue with the remaining work without repeating completed tool operations."
+                        : "context_compact complete. A handoff summary of your previous conversation path was injected above. Read it to understand your new state. Execute the Next Step from the summary",
                 );
             } catch (err) {
                 // A replaced session owns neither this failure notification nor its follow-up.
@@ -682,7 +741,7 @@ export default function (pi: ExtensionAPI) {
                 activeCommandCtx.ui.notify(`context_compact failed: ${message}`, "error");
                 sendSystemNotification([
                     `context_compact failed: ${message}`,
-                    "No compaction was applied; continue from the current path. Retry only with a fresh timeline/summary.",
+                    "Inspect the current path before retrying. A recoverable summary branch may have been created.",
                 ].join("\n"));
             }
         }, 0);

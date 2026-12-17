@@ -5,7 +5,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { Container, Text, Spacer } from "@earendil-works/pi-tui";
-import { formatTokens } from "./utils.js";
+import { formatTokens, RetainedCompactOutputType } from "./utils.js";
 
 export default function (pi: ExtensionAPI) {
   pi.registerCommand("context", {
@@ -38,7 +38,7 @@ export default function (pi: ExtensionAPI) {
           // Tool calls count as tool traffic; text and thinking stay conversation.
           toolUseTokensRaw += estimateTokens({ ...m, content: m.content.filter((p) => p.type === "toolCall") });
           msgTokensRaw += estimateTokens({ ...m, content: m.content.filter((p) => p.type !== "toolCall") });
-        } else if (m.role === "toolResult") {
+        } else if (m.role === "toolResult" || (m.role === "custom" && m.customType === RetainedCompactOutputType)) {
           toolResultTokensRaw += estimateTokens(m);
         } else if (m.role === "bashExecution") {
           toolUseTokensRaw += estimateTokens(m);

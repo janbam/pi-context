@@ -124,6 +124,13 @@ function sessionAncestry(startId, entriesById) {
     return path;
 }
 
+/** Resolve the logical target of a compact branch that prepended retained tool output or store state. */
+function summaryTargetId(entry, entriesById) {
+    const target = entry.details?.piContextTargetId;
+    if (typeof target === 'string' && sessionAncestry(entry.parentId, entriesById).some(ancestor => ancestor.id === target)) return target;
+    return entry.parentId ?? null;
+}
+
 function analyzeSessionTools(entries, entriesById, checkpoints, warnings) {
     const cwd = entries.find(entry => entry.type === 'session')?.cwd;
     const tools = [], milestones = [], skillReads = [], compactAttempts = [];
@@ -133,11 +140,12 @@ function analyzeSessionTools(entries, entriesById, checkpoints, warnings) {
         const base = { line: entry.line, time: Date.parse(entry.timestamp), entryId: entry.id ?? null };
         const kind = entry.message?.role === 'user' ? 'user' : entry.type === 'branch_summary' ? 'branch'
             : entry.type === 'compaction' ? 'native-compaction' : null;
+        const targetId = kind === 'branch' ? summaryTargetId(entry, entriesById) : null;
         if (kind) milestones.push({ ...base, kind, label: kind === 'user' ? 'User turn'
             : kind === 'branch' ? 'Branch summary' : 'Native compaction',
-            ...(kind === 'branch' ? { fromId: entry.fromId ?? null, targetId: entry.parentId ?? null,
+            ...(kind === 'branch' ? { fromId: entry.fromId ?? null, targetId,
                 fromLine: entriesById.get(entry.fromId)?.line ?? null,
-                targetLine: entriesById.get(entry.parentId)?.line ?? null } : {}) });
+                targetLine: entriesById.get(targetId)?.line ?? null } : {}) });
         if (entry.message?.role !== 'assistant') continue;
         const entryTools = toolCalls(entry).map((call, index) => {
             const name = typeof call.name === 'string' ? call.name : 'unknown';
@@ -195,8 +203,8 @@ function analyzeSessionTools(entries, entriesById, checkpoints, warnings) {
         const oldIds = new Set(oldPath.map(ancestor => ancestor.id));
         const nativeBoundary = oldPath.find(ancestor => ancestor.type === 'compaction');
         if (branch && nativeBoundary) warnings.push(`Line ${tool.line}: prior native compaction makes raw visibility uncertain; removed tools describe historical ancestry, and pre-compaction reads are excluded from reread evidence`);
-        // Only the actual branch parent proves what was retained. Pending targets are intentions only.
-        let targetId = branch ? branch.parentId ?? null : null;
+        // The summary records the target. Ancestry below determines what was actually retained.
+        let targetId = branch ? summaryTargetId(branch, entriesById) : null;
         if (!branch && typeof args.target === 'string') {
             const named = checkpoints.findLast(checkpoint => checkpoint.line <= tool.line && checkpoint.name === args.target);
             targetId = args.target.toLowerCase() === 'root' ? oldPath.findLast(ancestor => ancestor.type !== 'session')?.id ?? null
@@ -280,6 +288,7 @@ export function analyzeSessionSnapshot(snapshot) {
     const points = [], usageRows = [], checkpoints = [], events = [];
     const totals = Object.fromEntries([...usageFields, 'total'].map(field => [field, 0]));
     let cumulative = 0, excludedZeroContext = 0, missingAssistantUsage = 0, lastTime = -Infinity;
+    let warnedNestedCalls = false;
     for (const entry of entries) {
         const time = Date.parse(entry.timestamp);
         if (!Number.isFinite(time)) throw new Error(`Session timestamp invalid at line ${entry.line}`);
@@ -287,6 +296,14 @@ export function analyzeSessionSnapshot(snapshot) {
         lastTime = time;
         const base = { line: entry.line, entryId: entry.id ?? null, timestamp: entry.timestamp, time };
         const message = entry.message;
+        // Only direct transcript calls have standalone result evidence here.
+        // Warn even when codemode's nested recorder is missing or incomplete.
+        if (!warnedNestedCalls && (message?.nestedCalls !== undefined ||
+            (message?.role === 'toolResult' && ['codemode', 'functions.codemode'].includes(message.toolName)) ||
+            toolCalls(entry).some(call => ['codemode', 'functions.codemode'].includes(call.name)))) {
+            warnings.push('Codemode nested tool calls are not analyzed: tool/compact counts cover only direct calls, so zero counts do not prove absence. Codemode compaction attribution, recovery, and threshold simulation are incomplete.');
+            warnedNestedCalls = true;
+        }
         const isAssistant = entry.type === 'message' && message?.role === 'assistant';
         const usage = isAssistant || message?.role === 'toolResult' ? message?.usage
             : ['compaction', 'branch_summary'].includes(entry.type) ? entry.usage : null;
